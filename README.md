@@ -1,5 +1,7 @@
 # OpenVA-Dialogue-GPT-Live
 
+**English** | [简体中文](README_zh-CN.md)
+
 Full-duplex real-time audio-visual dialogue system integrating **OpenAI GPT-Live** realtime audio transport, **DyStream/LIA** neural avatar rendering, **SmallWebRTC (UDP)** lockstep A/V streaming, and optional **MeanVC2** streaming voice conversion on a single GPU.
 
 ## Highlights

@@ -19,7 +19,12 @@ import gradio as gr
 from openai import OpenAI
 
 import app
-import dual_gpu_mic_realtime_ui_v8_playbuffer as base
+
+_STEP1500_WEIGHT = Path(__file__).resolve().parent / "research/listener/step1500/weights/step_001500.pt"
+if os.getenv("OPENVA_LISTENER_STEP1500", "").strip().lower() in {"1", "true", "yes"} or _STEP1500_WEIGHT.is_file():
+    import dual_gpu_step1500 as base
+else:
+    import dual_gpu_mic_realtime_ui_v8_playbuffer as base
 
 
 # -------------------------

@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-单卡实时全双工音视频对话系统，融合 **OpenAI GPT-Live** 实时语音传输、**DyStream/LIA** 神经虚拟人渲染、**SmallWebRTC (UDP)** 锁步音画同步推流，以及可选的 **MeanVC2** 实时零样本音色转换。
+单卡 / 双卡实时全双工音视频对话系统，融合 **OpenAI GPT-Live** 实时语音传输、**DyStream/LIA** 神经虚拟人渲染、**SmallWebRTC (UDP)** 锁步音画同步推流、可选 **Step-1500** 倾听适配器，以及可选 **MeanVC2** 实时零样本音色转换。
 
 ## 核心特性
 
@@ -13,24 +13,30 @@
   - `pacer.py`：两级输出缓存环与有界实现节拍器（Realization Pacer）。
   - `session.py` 与 `metrics.py`：全双工会话编排与结构化 JSONL 延迟遥测记录。
 - **锁步 SmallWebRTC UDP 推流（`gptlive_webrtc_server.py`、`webrtc_media.py`）**
-  - 统一 `AVSyncTimeline` 时间轴，通过采样级 16 kHz 音频延迟线（默认 `160 ms`）精准补偿 DyStream `feature_lag_frames` 带来的视觉渲染延迟。
-  - 成对 `(rgb, audio_chunks)` 原子时间槽队列共享同一墙钟基准，消除欠载、溢出或打断时的服务端音画漂移。
-  - 优先协商 H.264 视频编码，并在 16 kHz → 48 kHz 多相 3× 重采样中加入欠载淡入淡出处理，消除爆音。
+  - 统一 `AVSyncTimeline` 时间轴，通过采样级 16 kHz 音频延迟线（默认 `160 ms`）补偿 DyStream 视觉渲染延迟，并内置欠载安全回退与墙钟追帧防漂移机制。
+  - 独立 `FastH264Encoder`（`h264_nvenc` 与无 NVENC 环境下自动锁定的 `libx264` 回退），支持干净的 IDR/SPS+PPS 重建（消除白屏闪帧）、视频软件 RTP Pacing 与抗 VPN 分片配置（`1050 B` MTU、`650 kbps`、`8 s` GOP）。
+  - 统一 `a=msid` SDP 重写配合浏览器端 `jitterBufferTarget`（`60 ms`）上限，保持紧耦合唇形同步，同时在 16 kHz → 48 kHz 多相 3× 重采样中加入欠载淡入淡出消爆音。
 - **无 Root 权限的集群 UDP 中继（`tools/webrtc_udp_relay.py`）**
-  - 轻量级对称 UDP 中继，运行于双网卡登录节点，通过内网 HTTP 控制端口动态注册 GPU 节点的 `aiortc` 临时 UDP 端口，无需 `coturn` 或 root 权限。
+  - 轻量级对称 UDP 中继（内置 2 MB 收发缓冲区），运行于双网卡登录节点，通过内网 HTTP 控制端口动态注册 GPU 节点的 `aiortc` 临时 UDP 端口，无需 `coturn` 或 root 权限。
+- **可选 Step-1500 倾听适配器与说话首跳热抢占（`dual_gpu_step1500.py`、`research/listener/step1500/`、`server_mse.py`）**
+  - 提供 rank-8 残差倾听投影适配器工具包（`research/listener/step1500/`）；放置本地权重 `weights/step_001500.pt`（或设置 `OPENVA_LISTENER_STEP1500=1`）即可自动启用。
+  - `server_mse.py` 新增说话首跳热抢占以消除空闲节拍网格等待，并支持可选自声循环倾听条件音频。
 - **可选零样本流式变声（`pipecat_dystream/gpt_live/voice_cloner.py`）**
-  - 位于 `OutputSpeechGate` 与 `RealizationBlockPacer` 之间，基于 [ASLP-lab/MeanVC2](https://github.com/ASLP-lab/MeanVC2) 与离线提取的说话人向量（Speaker Embedding），支持打断时 O(1) 缓存清空。
+  - 位于 `OutputSpeechGate` 与 `RealizationBlockPacer` 之间，基于 [ASLP-lab/MeanVC2](https://github.com/ASLP-lab/MeanVC2) 与离线提取的说话人向量（Speaker Embedding），支持双卡指定推理设备（`GPT_LIVE_VC_DEVICE=cuda:N`）与打断时 O(1) 缓存清空。
 
 ## 目录结构
 
 ```text
-├── gptlive_webrtc_server.py       # 单卡 FastAPI + aiortc WebRTC 服务端
-├── server_mse.py                  # 支持 GPT-Live 后端的 MSE 推流服务端
-├── pipecat_dystream/gpt_live/     # 全双工传输、状态机、VAD 门控、节拍器、WebRTC 轨道与变声模块
+├── gptlive_webrtc_server.py       # FastAPI + aiortc SmallWebRTC 服务端（支持单卡/双卡）
+├── server_mse.py                  # 支持 GPT-Live 与首跳热抢占的 MSE 推流服务端
+├── dual_gpu_step1500.py           # 集成 Step-1500 倾听适配器的 DyStream 实时工作进程
+├── research/listener/step1500/    # Rank-8 倾听适配器、引擎补丁与校验脚本
+├── pipecat_dystream/gpt_live/     # 全双工传输、状态机、VAD 门控、节拍器、H.264/RTP 与变声
 ├── tools/webrtc_udp_relay.py      # 登录节点 <-> GPU 节点对称 UDP 中继
-├── static/gptlive_webrtc.html     # 浏览器端 WebRTC 交互页面
+├── static/gptlive_webrtc.html     # 浏览器端 WebRTC 交互页面（含麦克风与音画遥测）
 ├── scripts/
-│   ├── start_gptlive_webrtc_gpu02.sh
+│   ├── start_gptlive_webrtc_gpu01.sh  # 双卡拆分启动脚本（motion=0, render+VC=1）
+│   ├── start_gptlive_webrtc_gpu02.sh  # 单卡启动脚本
 │   ├── start_gptlive_gpu02.sh
 │   ├── start_gptlive_relay_gpu02.sh
 │   ├── start_webrtc_udp_relay.sh

@@ -45,7 +45,7 @@ class StreamingVoiceCloner:
         from src.dit import DiT
 
         self._torch = torch
-        self._device = device if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+        self._device = device if (device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
         self._model_kind = model_kind
         self._n_steps = max(1, int(n_steps))
         self._output_gain = float(output_gain)
@@ -135,8 +135,8 @@ class StreamingVoiceCloner:
         # Warm up CUDA kernels with 400ms of silence so turn #1 has zero JIT overhead.
         silence = np.zeros(6400, dtype=np.float32)
         self._process_unlocked(silence)
-        if self._device == "cuda":
-            self._torch.cuda.synchronize()
+        if self._device.startswith("cuda"):
+            self._torch.cuda.synchronize(self._device)
 
     def reset(self) -> None:
         with self._lock:

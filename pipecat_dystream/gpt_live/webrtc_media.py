@@ -11,17 +11,30 @@ from __future__ import annotations
 
 import asyncio
 import audioop
+import concurrent.futures
 import fractions
+import math
+import os
 import re
+import struct
 import threading
 import time
+import traceback
+import uuid
 from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import av
 import numpy as np
-from aiortc import MediaStreamTrack
+from aiortc import MediaStreamTrack, clock, rtp
+from aiortc.codecs import h264 as aiortc_h264
+from aiortc.codecs.h264 import H264Encoder
+from aiortc.mediastreams import MediaStreamError, convert_timebase
+from aiortc.rtcrtpsender import RTCEncodedFrame, RTCRtpSender
+from aiortc.rtp import RTP_HISTORY_SIZE, RtpPacket
+from aiortc.utils import random16, random32, uint16_add, uint32_add
 
 
 _CANDIDATE_RE = re.compile(
@@ -49,15 +62,30 @@ def rewrite_sdp_candidates(
     target_ip: str,
     public_ip: str,
     port_map: dict[int, int],
+    unified_stream_id: str | None = None,
 ) -> str:
-    """Rewrite GPU-node UDP host candidates to the login-node public IP/port.
-
-    Drops unreachable private/loopback/IPv6 host candidates so the browser's ICE
-    agent connects directly to public_ip on the very first STUN check.
+    """Rewrite GPU-node UDP host candidates to the login-node public IP/port
+    and enforce one unified a=msid stream ID across audio and video sections
+    so the browser WebRTC lip-sync synchronizer locks both tracks together.
     """
+    raw_lines = sdp.splitlines()
+    stream_id = unified_stream_id
+    if not stream_id:
+        for line in raw_lines:
+            if line.startswith("a=msid:"):
+                parts = line[len("a=msid:"):].strip().split()
+                if parts:
+                    stream_id = parts[0]
+                    break
+    if not stream_id:
+        stream_id = str(uuid.uuid4())
+
     out_lines: list[str] = []
     line_sep = "\r\n" if "\r\n" in sdp else "\n"
-    for raw in sdp.splitlines():
+    in_av_section = False
+    for raw in raw_lines:
+        if raw.startswith("m="):
+            in_av_section = raw.startswith("m=audio ") or raw.startswith("m=video ")
         m = _CANDIDATE_RE.match(raw.strip())
         if m:
             ip = m.group(4)
@@ -71,6 +99,14 @@ def rewrite_sdp_candidates(
             continue
         if raw.startswith("c=IN IP4 ") and target_ip in raw:
             out_lines.append(f"c=IN IP4 {public_ip}")
+            continue
+        if raw.startswith("a=msid-semantic:"):
+            out_lines.append(f"a=msid-semantic: WMS {stream_id}")
+            continue
+        if in_av_section and raw.startswith("a=msid:"):
+            parts = raw[len("a=msid:"):].strip().split()
+            track_id = parts[1] if len(parts) > 1 else str(uuid.uuid4())
+            out_lines.append(f"a=msid:{stream_id} {track_id}")
             continue
         out_lines.append(raw)
     return line_sep.join(out_lines) + line_sep
@@ -97,7 +133,8 @@ class AVSyncTimeline:
         self,
         *,
         fps: float = 12.5,
-        max_slots: int = 6,
+        max_slots: int = 10,
+        preroll_slots: int = 0,
         audio_sync_delay_ms: float = 160.0,
         initial_rgb: np.ndarray | None = None,
     ):
@@ -105,7 +142,10 @@ class AVSyncTimeline:
         self.slot_sec = 1.0 / self.fps
         self.audio_frames_per_slot = max(1, int(round(self.slot_sec / self.AUDIO_FRAME_SEC)))
         self.video_pts_step = int(round(90_000 / self.fps))
-        self._max_slots = max(2, int(max_slots))
+        self._max_slots = max(3, int(max_slots))
+        self._preroll_slots = max(0, min(int(preroll_slots), self._max_slots - 1))
+        self._preroll_waits = 0
+        self._awaiting_initial_preroll = self._preroll_slots > 1
 
         # Fixed sample-accurate 16kHz delay line to align audio with DyStream visual lag.
         self.audio_sync_delay_ms = max(0.0, float(audio_sync_delay_ms))
@@ -211,7 +251,16 @@ class AVSyncTimeline:
 
     def _materialize_slot_unlocked(self, slot_id: int) -> _AVSlot:
         while self._next_slot_id <= slot_id:
-            if self._slots:
+            ready = bool(self._slots)
+            # Only apply optional preroll at initial connect / post-bargein; NEVER delay
+            # mid-stream recovery after an underrun (which amplifies jitter into choppy gaps).
+            if ready and self._awaiting_initial_preroll and self._preroll_slots > 1:
+                if len(self._slots) < self._preroll_slots and self._preroll_waits < self._preroll_slots:
+                    self._preroll_waits += 1
+                    ready = False
+            if ready:
+                self._preroll_waits = 0
+                self._awaiting_initial_preroll = False
                 slot = self._slots.popleft()
                 self._last_rgb = slot.rgb
                 if self._in_underrun and slot.audio_chunks:
@@ -240,7 +289,12 @@ class AVSyncTimeline:
             stale = self._next_slot_id - 9
             if stale in self._slot_cache:
                 del self._slot_cache[stale]
-        return self._slot_cache[slot_id]
+        slot = self._slot_cache.get(slot_id)
+        if slot is not None:
+            return slot
+        if self._slot_cache:
+            return self._slot_cache[self._next_slot_id - 1]
+        return _AVSlot(rgb=self._last_rgb, audio_chunks=[self.SILENCE_20MS] * self.audio_frames_per_slot)
 
     def get_video_rgb(self, slot_id: int) -> np.ndarray:
         with self._lock:
@@ -270,6 +324,8 @@ class AVSyncTimeline:
             self._pcm48_buf.clear()
             self._up_hist.fill(0.0)
             self._in_underrun = True
+            self._preroll_waits = 0
+            self._awaiting_initial_preroll = self._preroll_slots > 1
             self._last_48k_sample = 0
             if self._delay_samples_16k > 0:
                 self._audio_delay_buf = np.zeros(self._delay_samples_16k, dtype=np.float32)
@@ -350,8 +406,13 @@ class DyStreamVideoTrack(MediaStreamTrack):
     async def recv(self) -> av.VideoFrame:
         start = self._timeline.ensure_start_mono()
         if self._emitted > 0:
+            now = time.monotonic()
+            wall_slot = int((now - start) / self._timeline.slot_sec)
+            if wall_slot > self._emitted + 1:
+                self._emitted = wall_slot
+                self._pts = self._emitted * self._timeline.video_pts_step
             target = start + self._emitted * self._timeline.slot_sec
-            wait = target - time.monotonic()
+            wait = target - now
             if wait > 0:
                 await asyncio.sleep(wait)
 
@@ -373,7 +434,8 @@ class DyStreamWebRTCClient:
         *,
         stride: int = 2,
         audio_sync_delay_ms: float = 160.0,
-        max_slots: int = 6,
+        max_slots: int = 10,
+        preroll_slots: int = 0,
         initial_rgb: np.ndarray | None = None,
     ):
         self.loop = loop
@@ -382,6 +444,7 @@ class DyStreamWebRTCClient:
         self.timeline = AVSyncTimeline(
             fps=self.output_fps,
             max_slots=max_slots,
+            preroll_slots=preroll_slots,
             audio_sync_delay_ms=audio_sync_delay_ms,
             initial_rgb=initial_rgb,
         )
@@ -443,3 +506,396 @@ class DyStreamWebRTCClient:
             "audio_dropped": self.audio_track.dropped_frames,
             "audio_silence_fills": self.audio_track.silence_fills,
         }
+
+
+class FastH264Encoder(H264Encoder):
+    """Zero-delay hardware H.264 (NVENC) encoder with ultrafast libx264 fallback.
+
+    Tuned for 512x512 talking-head WebRTC over constrained/VPN links:
+    1. Compact default bitrate (650 kbps, clamped 350k-1000k) and 8s GOP to avoid
+       periodic 40 KB keyframe bursts (while Chrome PLI still triggers instant IDR).
+    2. Safe MTU packetization (default 1050 bytes) to avoid MTU=1400 VPN fragmentation.
+    3. Clean SPS+PPS+IDR on every init/reinit and monotonic encoder PTS.
+    """
+
+    VIDEO_TIME_BASE = fractions.Fraction(1, 90_000)
+
+    def __init__(
+        self,
+        *,
+        fps: float = 12.5,
+        width: int = 512,
+        height: int = 512,
+        bitrate: int = 650_000,
+        gop_sec: float = 8.0,
+        packet_max: int = 1050,
+        preferred: str = "nvenc",
+    ):
+        super().__init__()
+        self._fps = max(1.0, float(fps))
+        self._fps_frac = fractions.Fraction(self._fps).limit_denominator(1000)
+        self._gop_sec = max(1.0, float(gop_sec))
+        self._gop = max(5, int(round(self._fps * self._gop_sec)))
+        self._packet_max = max(512, min(1300, int(packet_max)))
+        self._configured_bitrate = max(350_000, min(1_000_000, int(bitrate)))
+        self._target_bitrate = self._configured_bitrate
+        self._preferred = preferred.strip().lower()
+        self._codec_lock = threading.Lock()
+        self._closed = False
+        self.backend = "uninitialized"
+        self._width = int(width)
+        self._height = int(height)
+        self._frame_idx = 0
+        self._force_next_keyframe = True
+        self._last_reinit_mono = 0.0
+        self._init_and_warm(self._width, self._height, self._target_bitrate, warm=True)
+
+    @property
+    def gop_sec(self) -> float:
+        return self._gop_sec
+
+    @property
+    def packet_max(self) -> int:
+        return self._packet_max
+
+    @property
+    def target_bitrate(self) -> int:
+        return self._target_bitrate
+
+    @target_bitrate.setter
+    def target_bitrate(self, bitrate: int) -> None:
+        # Keep 512x512 talking-head stream lean (350k-1000k) so REMB cannot burst the VPN tunnel.
+        clamped = max(350_000, min(1_000_000, int(bitrate)))
+        self._target_bitrate = clamped
+
+    def _open_nvenc(self, width: int, height: int, bitrate: int) -> av.CodecContext:
+        ctx = av.CodecContext.create("h264_nvenc", "w")
+        ctx.width = width
+        ctx.height = height
+        ctx.pix_fmt = "yuv420p"
+        ctx.bit_rate = bitrate
+        ctx.framerate = self._fps_frac
+        ctx.time_base = fractions.Fraction(self._fps_frac.denominator, self._fps_frac.numerator)
+        ctx.gop_size = self._gop
+        ctx.max_b_frames = 0
+        # Tight VBV buffer (~165ms) keeps IDR keyframes compact (~12-18 KB) to avoid UDP bursts.
+        bufsize = max(120_000, int(bitrate // 6))
+        ctx.options = {
+            "preset": "p1",
+            "tune": "ull",
+            "zerolatency": "1",
+            "delay": "0",
+            "rc-lookahead": "0",
+            "rc": "vbr",
+            "maxrate": str(bitrate),
+            "bufsize": str(bufsize),
+            "profile": "baseline",
+            "forced-idr": "1",
+            "strict_gop": "1",
+            "no-scenecut": "1",
+            "aud": "0",
+        }
+        ctx.open()
+        return ctx
+
+    def _open_libx264(self, width: int, height: int, bitrate: int) -> av.CodecContext:
+        ctx = av.CodecContext.create("libx264", "w")
+        ctx.width = width
+        ctx.height = height
+        ctx.pix_fmt = "yuv420p"
+        ctx.bit_rate = bitrate
+        ctx.framerate = self._fps_frac
+        ctx.time_base = fractions.Fraction(self._fps_frac.denominator, self._fps_frac.numerator)
+        ctx.gop_size = self._gop
+        ctx.max_b_frames = 0
+        bufsize = max(120_000, int(bitrate // 6))
+        ctx.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "level": "31",
+            "threads": "2",
+            "g": str(self._gop),
+            "keyint_min": str(self._gop),
+            "maxrate": str(bitrate),
+            "bufsize": str(bufsize),
+            "slice-max-size": str(self._packet_max),
+            "repeat-headers": "1",
+        }
+        ctx.profile = "Baseline"
+        ctx.open()
+        return ctx
+
+    def _close_codec_unlocked(self) -> None:
+        self.codec = None
+
+    def _init_and_warm(self, width: int, height: int, bitrate: int, *, warm: bool = False) -> None:
+        self._close_codec_unlocked()
+        self._frame_idx = 0
+        self._force_next_keyframe = True
+        self._last_reinit_mono = time.monotonic()
+
+        if self._preferred == "nvenc":
+            try:
+                ctx = self._open_nvenc(width, height, bitrate)
+                if warm:
+                    warm_frame = av.VideoFrame.from_ndarray(
+                        np.zeros((height, width, 3), dtype=np.uint8),
+                        format="rgb24",
+                    ).reformat(format="yuv420p")
+                    warm_frame.pts = 0
+                    warm_frame.time_base = ctx.time_base
+                    warm_frame.pict_type = av.video.frame.PictureType.I
+                    _ = list(ctx.encode(warm_frame))
+                    self._frame_idx = 1
+                self.codec = ctx
+                self._width = width
+                self._height = height
+                self._configured_bitrate = bitrate
+                self.backend = "h264_nvenc"
+                return
+            except Exception:
+                self._close_codec_unlocked()
+                self._preferred = "libx264"
+
+        ctx = self._open_libx264(width, height, bitrate)
+        self.codec = ctx
+        self._width = width
+        self._height = height
+        self._configured_bitrate = bitrate
+        self.backend = "libx264_ultrafast"
+
+    @staticmethod
+    def _packetize_fu_a_sized(data: bytes, packet_max: int) -> list[bytes]:
+        available_size = packet_max - aiortc_h264.FU_A_HEADER_SIZE
+        payload_size = len(data) - aiortc_h264.NAL_HEADER_SIZE
+        num_packets = math.ceil(payload_size / available_size)
+        num_larger_packets = payload_size % num_packets
+        package_size = payload_size // num_packets
+
+        f_nri = data[0] & (0x80 | 0x60)
+        nal = data[0] & 0x1F
+        fu_indicator = f_nri | aiortc_h264.NAL_TYPE_FU_A
+        fu_header_end = bytes([fu_indicator, nal | 0x40])
+        fu_header_middle = bytes([fu_indicator, nal])
+        fu_header = bytes([fu_indicator, nal | 0x80])
+
+        packages: list[bytes] = []
+        offset = aiortc_h264.NAL_HEADER_SIZE
+        while offset < len(data):
+            if num_larger_packets > 0:
+                num_larger_packets -= 1
+                chunk = data[offset : offset + package_size + 1]
+                offset += package_size + 1
+            else:
+                chunk = data[offset : offset + package_size]
+                offset += package_size
+            if offset == len(data):
+                fu_header = fu_header_end
+            packages.append(fu_header + chunk)
+            fu_header = fu_header_middle
+        return packages
+
+    @staticmethod
+    def _packetize_stap_a_sized(
+        data: bytes, packages_iterator: Iterator[bytes], packet_max: int
+    ) -> tuple[bytes, bytes | None]:
+        counter = 0
+        available_size = packet_max - aiortc_h264.STAP_A_HEADER_SIZE
+        stap_header = aiortc_h264.NAL_TYPE_STAP_A | (data[0] & 0xE0)
+        payload = bytearray()
+        nalu: bytes | None = data
+        try:
+            while nalu is not None and len(nalu) <= available_size and counter < 9:
+                stap_header |= nalu[0] & 0x80
+                nri = nalu[0] & 0x60
+                if (stap_header & 0x60) < nri:
+                    stap_header = (stap_header & 0x9F) | nri
+                available_size -= aiortc_h264.LENGTH_FIELD_SIZE + len(nalu)
+                counter += 1
+                payload.extend(struct.pack("!H", len(nalu)))
+                payload.extend(nalu)
+                nalu = next(packages_iterator)
+            if counter == 0:
+                nalu = next(packages_iterator)
+        except StopIteration:
+            nalu = None
+
+        if counter <= 1:
+            return data, nalu
+        return bytes([stap_header]) + bytes(payload), nalu
+
+    @classmethod
+    def _packetize_sized(cls, packages: Iterable[bytes], packet_max: int) -> list[bytes]:
+        out: list[bytes] = []
+        it = iter(packages)
+        pkg = next(it, None)
+        while pkg is not None:
+            if len(pkg) > packet_max:
+                out.extend(cls._packetize_fu_a_sized(pkg, packet_max))
+                pkg = next(it, None)
+            else:
+                packed, pkg = cls._packetize_stap_a_sized(pkg, it, packet_max)
+                out.append(packed)
+        return out
+
+    def _encode_frame(self, frame: av.VideoFrame, force_keyframe: bool):
+        with self._codec_lock:
+            if self._closed:
+                return
+            geom_changed = (
+                self.codec is None
+                or frame.width != self._width
+                or frame.height != self._height
+            )
+            bitrate_changed = (
+                abs(self._target_bitrate - self._configured_bitrate)
+                / max(1, self._configured_bitrate)
+                > 0.35
+                and (time.monotonic() - self._last_reinit_mono) >= 3.0
+            )
+            if geom_changed or bitrate_changed:
+                self._init_and_warm(
+                    frame.width,
+                    frame.height,
+                    self._target_bitrate,
+                    warm=False,
+                )
+
+            yuv = frame.reformat(format="yuv420p") if frame.format.name != "yuv420p" else frame
+            yuv.pts = self._frame_idx
+            yuv.time_base = self.codec.time_base
+            self._frame_idx += 1
+
+            need_idr = force_keyframe or self._force_next_keyframe
+            self._force_next_keyframe = False
+            yuv.pict_type = av.video.frame.PictureType.I if need_idr else av.video.frame.PictureType.NONE
+            data_to_send = b"".join(bytes(pkg) for pkg in self.codec.encode(yuv))
+            if data_to_send:
+                yield from self._split_bitstream(data_to_send)
+
+    def encode(self, frame: av.VideoFrame, force_keyframe: bool = False) -> tuple[list[bytes], int]:
+        packages = self._encode_frame(frame, force_keyframe)
+        timestamp = convert_timebase(frame.pts, frame.time_base, self.VIDEO_TIME_BASE)
+        return self._packetize_sized(packages, self._packet_max), timestamp
+
+    def close(self) -> None:
+        with self._codec_lock:
+            self._closed = True
+            self._close_codec_unlocked()
+
+
+def bind_dedicated_video_encoder(
+    sender: RTCRtpSender,
+    encoder: FastH264Encoder,
+    *,
+    pace_step_sec: float = 0.0018,
+    max_pace_span_sec: float = 0.044,
+) -> concurrent.futures.ThreadPoolExecutor:
+    """Attach FastH264Encoder on a dedicated single-thread executor with software RTP pacing."""
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix="webrtc-h264",
+    )
+    sender._RTCRtpSender__encoder = encoder
+
+    async def _next_encoded_frame_isolated(codec):
+        track = sender._RTCRtpSender__track
+        data = await track.recv()
+        if not sender._enabled:
+            return None
+        audio_level = None
+        if isinstance(data, av.frame.Frame):
+            if isinstance(data, av.AudioFrame):
+                audio_level = rtp.compute_audio_level_dbov(data)
+            force_keyframe = sender._RTCRtpSender__force_keyframe
+            sender._RTCRtpSender__force_keyframe = False
+            loop = sender._RTCRtpSender__loop
+            payloads, timestamp = await loop.run_in_executor(
+                executor, encoder.encode, data, force_keyframe
+            )
+        else:
+            payloads, timestamp = encoder.pack(data)
+        if not payloads:
+            return None
+        return RTCEncodedFrame(payloads, timestamp, audio_level)
+
+    async def _run_rtp_paced(codec) -> None:
+        sender._RTCRtpSender__log_debug("- RTP started (paced)")
+        sender._RTCRtpSender__rtp_started.set()
+
+        sequence_number = random16()
+        timestamp_origin = random32()
+        try:
+            while True:
+                if not sender._RTCRtpSender__track:
+                    await asyncio.sleep(0.02)
+                    continue
+
+                enc_frame = await sender._next_encoded_frame(codec)
+                if enc_frame is None:
+                    continue
+
+                timestamp = uint32_add(timestamp_origin, enc_frame.timestamp)
+                n_pkts = len(enc_frame.payloads)
+                if n_pkts > 2 and pace_step_sec > 0.0:
+                    span = min(max_pace_span_sec, (n_pkts - 1) * pace_step_sec)
+                    step = span / (n_pkts - 1)
+                    pace_t0 = time.monotonic()
+                else:
+                    step = 0.0
+                    pace_t0 = 0.0
+
+                for i, payload in enumerate(enc_frame.payloads):
+                    if step > 0.0 and i > 0:
+                        wait = (pace_t0 + i * step) - time.monotonic()
+                        if wait > 0.0005:
+                            await asyncio.sleep(wait)
+
+                    packet = RtpPacket(
+                        payload_type=codec.payloadType,
+                        sequence_number=sequence_number,
+                        timestamp=timestamp,
+                    )
+                    packet.ssrc = sender._ssrc
+                    packet.payload = payload
+                    packet.marker = 1 if (i == n_pkts - 1) else 0
+
+                    packet.extensions.abs_send_time = (
+                        clock.current_ntp_time() >> 14
+                    ) & 0x00FFFFFF
+                    packet.extensions.mid = sender._RTCRtpSender__mid
+                    if enc_frame.audio_level is not None:
+                        packet.extensions.audio_level = (False, -enc_frame.audio_level)
+
+                    sender._RTCRtpSender__log_debug("> %s", packet)
+                    sender._RTCRtpSender__rtp_history[
+                        packet.sequence_number % RTP_HISTORY_SIZE
+                    ] = packet
+                    packet_bytes = packet.serialize(
+                        sender._RTCRtpSender__rtp_header_extensions_map
+                    )
+                    await sender.transport._send_rtp(packet_bytes)
+
+                    sender._RTCRtpSender__ntp_timestamp = clock.current_ntp_time()
+                    sender._RTCRtpSender__rtp_timestamp = packet.timestamp
+                    sender._RTCRtpSender__octet_count += len(payload)
+                    sender._RTCRtpSender__packet_count += 1
+                    sequence_number = uint16_add(sequence_number, 1)
+        except (asyncio.CancelledError, ConnectionError, MediaStreamError):
+            pass
+        except Exception:
+            tb = traceback.format_exc()
+            sender._RTCRtpSender__log_warning(tb)
+            print(f"[WEBRTC VIDEO RTP ERROR]\n{tb}", flush=True)
+
+        if sender._RTCRtpSender__track:
+            sender._RTCRtpSender__track.stop()
+            sender._RTCRtpSender__track = None
+
+        sender._RTCRtpSender__encoder = None
+        sender._RTCRtpSender__log_debug("- RTP finished (paced)")
+        sender._RTCRtpSender__rtp_exited.set()
+
+    sender._next_encoded_frame = _next_encoded_frame_isolated
+    sender._run_rtp = _run_rtp_paced
+    return executor

@@ -10,8 +10,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import socket
 import time
 from typing import Any
+
+
+def _tune_udp_socket(transport: asyncio.DatagramTransport, buf_bytes: int = 2 * 1024 * 1024) -> None:
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return
+    for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, opt, buf_bytes)
+        except OSError:
+            pass
 
 
 class _PeerForwardProtocol(asyncio.DatagramProtocol):
@@ -72,6 +84,7 @@ class _PublicRelayProtocol(asyncio.DatagramProtocol):
         except Exception:
             self._pending.pop(client_addr, None)
             return
+        _tune_udp_socket(tr)
         self._peers[client_addr] = tr
         queued = self._pending.pop(client_addr, [])
         for pkt in queued:
@@ -114,6 +127,7 @@ class UDPRelayManager:
                 lambda: proto,
                 local_addr=(self._public_bind_ip, 0),
             )
+        _tune_udp_socket(tr)
         pub_port = int(tr.get_extra_info("sockname")[1])
         self._relays[key] = (pub_port, proto)
         print(

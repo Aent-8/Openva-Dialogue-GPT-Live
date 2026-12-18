@@ -1518,24 +1518,37 @@ class RealtimeMSEEngine:
             1,
             min(int(args.hop_ms * 16), int(0.08 * 16000)),
         )
+        self._listener_mic_target_rms = max(
+            0.0,
+            float(os.getenv("ENGINE_LISTENER_MIC_TARGET_RMS", "0.0")),
+        )
+        self._listener_mic_gain = 1.0
+        self._listener_self_loop_target_samples = max(
+            0,
+            int(round(float(os.getenv("ENGINE_LISTENER_SELF_LOOP_SEC", "0.0")) * 16000)),
+        )
+        self._listener_self_loop_min_samples = min(
+            self._listener_self_loop_target_samples,
+            int(round(1.6 * 16000)),
+        )
+        self._listener_self_loop_raw = np.zeros(0, dtype=np.float32)
+        self._listener_self_loop_locked = False
+        self._listener_self_loop_was_speaking = False
+        self._listener_self_loop_xfade = max(1, int(args.hop_ms * 16))
         if self.listener_audio_enabled:
             virtual_path = os.getenv(
                 "ENGINE_LISTENER_VIRTUAL_AUDIO",
                 "",
             ).strip()
-            if not virtual_path:
-                raise RuntimeError(
-                    "ENGINE_LISTENER_AUDIO=1 requires "
-                    "ENGINE_LISTENER_VIRTUAL_AUDIO"
+            if virtual_path:
+                loop_crossfade_samples = max(1, int(args.hop_ms * 16))
+                self._listener_virtual_audio = self._load_listener_virtual_audio(
+                    virtual_path,
+                    loop_crossfade_samples,
                 )
-            loop_crossfade_samples = max(1, int(args.hop_ms * 16))
-            self._listener_virtual_audio = self._load_listener_virtual_audio(
-                virtual_path,
-                loop_crossfade_samples,
-            )
-            self._listener_virtual_path = str(
-                Path(virtual_path).expanduser().resolve()
-            )
+                self._listener_virtual_path = str(
+                    Path(virtual_path).expanduser().resolve()
+                )
 
         self.worker_args = SimpleNamespace(
             sample=args.sample,
@@ -1575,6 +1588,7 @@ class RealtimeMSEEngine:
         self._interrupt_bridge_generation = -1
         self._interrupt_grace_active = False
         self._tts_reset_requested = threading.Event()
+        self._assistant_turn_preempt = threading.Event()
         self._assistant_turn_started_at = 0.0
         self._first_motion_submit_turn = -1
         self._first_rendered_frame_turn = -1
@@ -1664,20 +1678,33 @@ class RealtimeMSEEngine:
 
         self.log(f"[ENGINE VERSION] {ENGINE_VERSION}")
         if self.listener_audio_enabled:
-            virtual_rms = float(
-                np.sqrt(
-                    np.mean(self._listener_virtual_audio.astype(np.float32) ** 2)
-                    + 1e-12
+            if len(self._listener_virtual_audio) > 0:
+                virtual_rms = float(
+                    np.sqrt(
+                        np.mean(self._listener_virtual_audio.astype(np.float32) ** 2)
+                        + 1e-12
+                    )
                 )
-            )
-            self.log(
-                "[ENGINE VIRTUAL OTHER] loaded "
-                f"path={self._listener_virtual_path} "
-                f"samples={len(self._listener_virtual_audio)} "
-                f"seconds={len(self._listener_virtual_audio) / 16000.0:.3f} "
-                f"rms={virtual_rms:.6f} "
-                f"transition_ms={self._listener_transition_samples / 16.0:.1f}"
-            )
+                self.log(
+                    "[ENGINE VIRTUAL OTHER] loaded "
+                    f"path={self._listener_virtual_path} "
+                    f"samples={len(self._listener_virtual_audio)} "
+                    f"seconds={len(self._listener_virtual_audio) / 16000.0:.3f} "
+                    f"rms={virtual_rms:.6f} "
+                    f"transition_ms={self._listener_transition_samples / 16.0:.1f} "
+                    f"mic_target_rms={self._listener_mic_target_rms:.4f}"
+                )
+            else:
+                mode_desc = (
+                    f"self-voice loop target={self._listener_self_loop_target_samples / 16000.0:.2f}s"
+                    if self._listener_self_loop_target_samples > 0
+                    else "mic+silence only"
+                )
+                self.log(
+                    f"[ENGINE VIRTUAL OTHER] static_disabled ({mode_desc}) "
+                    f"transition_ms={self._listener_transition_samples / 16.0:.1f} "
+                    f"mic_target_rms={self._listener_mic_target_rms:.4f}"
+                )
         if self.turn_frame_capture_dir is not None:
             self.log(f"[TURN CAPTURE] dir={self.turn_frame_capture_dir}")
         self.feed_thread = threading.Thread(target=self._feed_and_collect_loop, daemon=True)
@@ -1837,6 +1864,7 @@ class RealtimeMSEEngine:
             turn_id = self._turn_id
             stream_generation = self._stream_generation
             self._assistant_turn_started_at = time.monotonic()
+            self._assistant_turn_preempt.set()
         self._broadcast_media_control(
             {
                 "type": "assistant_turn_started",
@@ -1890,6 +1918,7 @@ class RealtimeMSEEngine:
                 fallback_turn = self._turn_id
                 fallback_generation = self._stream_generation
                 self._assistant_turn_started_at = time.monotonic()
+                self._assistant_turn_preempt.set()
             debug_turn = self._turn_id
             self._speaker_chunks.append(x16.copy())
             self._speaker_samples += len(x16)
@@ -2352,6 +2381,112 @@ class RealtimeMSEEngine:
         speaking = available > 0 and hop_rms >= self.user_speaking_rms
         return out, speaking, hop_rms, remaining, available
 
+    def _level_user_mic_hop(self, hop: np.ndarray, hop_rms: float) -> np.ndarray:
+        target = self._listener_mic_target_rms
+        if target <= 0.0 or len(hop) == 0:
+            return hop
+        # Soft-knee downward leveling only (never amplifies quiet/noise hops):
+        # preserves natural prosody while taming 0.15-0.27 bluetooth AGC spikes.
+        if hop_rms > target:
+            desired_gain = max(0.15, min(1.0, (target / hop_rms) ** 0.75))
+        else:
+            desired_gain = 1.0
+        prev_gain = self._listener_mic_gain
+        alpha = 0.65 if desired_gain < prev_gain else 0.25
+        next_gain = prev_gain + alpha * (desired_gain - prev_gain)
+        self._listener_mic_gain = next_gain
+        if prev_gain == 1.0 and next_gain == 1.0:
+            return hop
+        gain_env = np.linspace(prev_gain, next_gain, len(hop), dtype=np.float32)
+        return np.clip(hop * gain_env, -0.95, 0.95).astype(np.float32, copy=False)
+
+    @staticmethod
+    def _build_seamless_loop(raw: np.ndarray, crossfade: int) -> np.ndarray:
+        xf = max(1, min(int(crossfade), len(raw) // 3))
+        w = np.linspace(0.0, 1.0, xf, dtype=np.float32)
+        bridge = raw[-xf:] * (1.0 - w) + raw[:xf] * w
+        return np.ascontiguousarray(
+            np.concatenate([raw[xf:-xf], bridge]),
+            dtype=np.float32,
+        )
+
+    def reset_listener_self_loop(self):
+        if self._listener_virtual_path:
+            return
+        with self._assistant_lock:
+            had_loop = len(self._listener_virtual_audio) > 0 or len(self._listener_self_loop_raw) > 0
+            self._listener_virtual_audio = np.zeros(0, dtype=np.float32)
+            self._listener_virtual_cursor = 0
+            self._listener_self_loop_raw = np.zeros(0, dtype=np.float32)
+            self._listener_self_loop_locked = False
+            self._listener_self_loop_was_speaking = False
+            if self._listener_other_source == "self_loop":
+                self._listener_other_source = "zero"
+        if had_loop:
+            self.log("[ENGINE SELF LOOP] reset for next session")
+
+    def _record_self_loop_hop(
+        self,
+        leveled_hop: np.ndarray,
+        user_available: int,
+        hop_samples: int,
+    ):
+        if (
+            self._listener_virtual_path
+            or self._listener_self_loop_locked
+            or self._listener_self_loop_target_samples <= 0
+        ):
+            return
+        if user_available < int(0.8 * hop_samples):
+            return
+        rms = float(np.sqrt(np.mean(leveled_hop.astype(np.float32) ** 2) + 1e-12))
+        if rms < max(self.user_speaking_rms * 1.5, 0.012):
+            return
+        raw = self._listener_self_loop_raw
+        if len(raw) == 0:
+            raw = leveled_hop.copy()
+        elif self._listener_self_loop_was_speaking:
+            raw = np.concatenate([raw, leveled_hop])
+        else:
+            # Smoothly splice across pauses so the recorded loop stays click-free.
+            sf = min(640, len(raw), len(leveled_hop))
+            w = np.linspace(0.0, 1.0, sf, dtype=np.float32)
+            blended = leveled_hop.copy()
+            blended[:sf] = raw[-sf:] * (1.0 - w) + leveled_hop[:sf] * w
+            raw = np.concatenate([raw, blended])
+        self._listener_self_loop_raw = raw
+
+        if len(raw) >= self._listener_self_loop_target_samples:
+            loop_audio = self._build_seamless_loop(
+                raw[:self._listener_self_loop_target_samples],
+                self._listener_self_loop_xfade,
+            )
+            self._listener_virtual_audio = loop_audio
+            self._listener_virtual_cursor = 0
+            self._listener_self_loop_locked = True
+            self._listener_self_loop_raw = np.zeros(0, dtype=np.float32)
+            loop_rms = float(np.sqrt(np.mean(loop_audio ** 2) + 1e-12))
+            self.log(
+                f"[ENGINE SELF LOOP] ready samples={len(loop_audio)} "
+                f"seconds={len(loop_audio) / 16000.0:.2f} rms={loop_rms:.5f}"
+            )
+        elif (
+            len(self._listener_virtual_audio) == 0
+            and self._listener_self_loop_min_samples > 0
+            and len(raw) >= self._listener_self_loop_min_samples
+        ):
+            loop_audio = self._build_seamless_loop(
+                raw,
+                self._listener_self_loop_xfade,
+            )
+            self._listener_virtual_audio = loop_audio
+            self._listener_virtual_cursor = 0
+            loop_rms = float(np.sqrt(np.mean(loop_audio ** 2) + 1e-12))
+            self.log(
+                f"[ENGINE SELF LOOP] provisional samples={len(loop_audio)} "
+                f"seconds={len(loop_audio) / 16000.0:.2f} rms={loop_rms:.5f}"
+            )
+
     def _pop_listener_other_hop(
         self,
         n: int,
@@ -2363,25 +2498,38 @@ class RealtimeMSEEngine:
             _,
             user_available,
         ) = self._pop_user_hop(n)
-        virtual_hop = self._next_virtual_listener_hop(n)
+        has_loop = len(self._listener_virtual_audio) > 0
+        loop_source = "virtual" if self._listener_virtual_path else "self_loop"
+        loop_mode = "LISTENER_VIRTUAL" if self._listener_virtual_path else "LISTENER_SELF_LOOP"
+        loop_hop = self._next_virtual_listener_hop(n) if has_loop else None
 
         if user_speaking and user_available > 0:
-            desired = user_hop
+            desired = self._level_user_mic_hop(user_hop, user_rms)
+            self._record_self_loop_hop(desired, user_available, n)
+            self._listener_self_loop_was_speaking = True
             source = "mic"
             mode = "USER_SPEAKING"
+        elif has_loop:
+            self._listener_self_loop_was_speaking = False
+            self._listener_mic_gain += 0.25 * (1.0 - self._listener_mic_gain)
+            desired = loop_hop
+            source = loop_source
+            mode = loop_mode
         else:
-            desired = virtual_hop
-            source = "virtual"
-            mode = "LISTENER_VIRTUAL"
+            self._listener_self_loop_was_speaking = False
+            self._listener_mic_gain += 0.25 * (1.0 - self._listener_mic_gain)
+            desired = np.zeros(n, dtype=np.float32)
+            source = "zero"
+            mode = "IDLE_NO_USER"
 
         previous_source = self._listener_other_source
         if previous_source != source:
             fade_count = min(self._listener_transition_samples, n)
             fade_in = np.linspace(0.0, 1.0, fade_count, dtype=np.float32)
-            if previous_source == "virtual":
-                previous = virtual_hop
+            if previous_source in ("virtual", "self_loop") and loop_hop is not None:
+                previous = loop_hop
             elif previous_source == "mic" and user_available > 0:
-                previous = user_hop
+                previous = user_hop * self._listener_mic_gain
             else:
                 previous = np.zeros(n, dtype=np.float32)
             desired = desired.copy()
@@ -2411,20 +2559,18 @@ class RealtimeMSEEngine:
         padding = hop_samples - real
         if padding <= 0:
             return out
-        # This is the normal reply-completion path, not barge-in.  Do not use
-        # an arbitrarily short padding slice (which can be one sample) to
-        # classify or consume the microphone.  Barge-in already has its own
-        # full-hop self+mic route.  Here the trained Listener/other branch
-        # resumes from the existing virtual-audio cursor exactly at the first
-        # padded self sample.
+        if len(self._listener_virtual_audio) == 0:
+            self._listener_other_source = "zero"
+            return out
+        loop_source = "virtual" if self._listener_virtual_path else "self_loop"
         listener_tail = self._next_virtual_listener_hop(padding)
-        if self._listener_other_source != "virtual":
+        if self._listener_other_source != loop_source:
             self.log(
                 "[ENGINE VIRTUAL OTHER] "
-                f"transition={self._listener_other_source}->virtual "
+                f"transition={self._listener_other_source}->{loop_source} "
                 "strict_branch_handoff=1"
             )
-        self._listener_other_source = "virtual"
+        self._listener_other_source = loop_source
         out[real:] = listener_tail
         return np.ascontiguousarray(out, dtype=np.float32)
 
@@ -2599,6 +2745,18 @@ class RealtimeMSEEngine:
                     frames_buf,
                 )
                 next_feed_time = now
+
+            if self._assistant_turn_preempt.is_set() and now < next_feed_time:
+                st_p, _, _, spk_p, _ = self._state_snapshot()
+                if (
+                    st_p == self.ASSISTANT_ACTIVE
+                    and spk_p >= hop_samples
+                    and len(audio_buf) + hop_samples <= self.audio_inflight_high_water_samples
+                ):
+                    self._assistant_turn_preempt.clear()
+                    next_feed_time = now
+                elif st_p != self.ASSISTANT_ACTIVE:
+                    self._assistant_turn_preempt.clear()
 
             if now >= next_feed_time:
                 (

@@ -24,6 +24,8 @@ from pipecat_dystream.gpt_live import GPTLiveDuplexSession
 from pipecat_dystream.gpt_live.voice_cloner import StreamingVoiceCloner
 from pipecat_dystream.gpt_live.webrtc_media import (
     DyStreamWebRTCClient,
+    FastH264Encoder,
+    bind_dedicated_video_encoder,
     extract_udp_host_ports,
     rewrite_sdp_candidates,
 )
@@ -102,6 +104,8 @@ class ActiveWebRTCSession:
         relay_url: str,
         target_ip: str,
         relay_ports: list[int],
+        video_encoder: FastH264Encoder | None = None,
+        video_executor: Any = None,
     ):
         self.engine = engine
         self.pc = pc
@@ -110,6 +114,8 @@ class ActiveWebRTCSession:
         self.relay_url = relay_url
         self.target_ip = target_ip
         self.relay_ports = relay_ports
+        self.video_encoder = video_encoder
+        self.video_executor = video_executor
         self.inbound_task: asyncio.Task | None = None
         self._closed = False
 
@@ -133,7 +139,14 @@ class ActiveWebRTCSession:
             await self.pc.close()
         except Exception:
             pass
+        if self.video_encoder is not None:
+            self.video_encoder.close()
+            self.video_encoder = None
+        if self.video_executor is not None:
+            self.video_executor.shutdown(wait=False)
+            self.video_executor = None
         await _unregister_udp_ports(self.relay_url, self.target_ip, self.relay_ports)
+        self.engine.reset_listener_self_loop()
         self.engine.log(f"[WEBRTC] session closed cleanly av_stats={self.media_client.stats()}")
 
 
@@ -157,7 +170,7 @@ async def lifespan(app: FastAPI):
             spk_emb_path=vc_emb,
             model_kind=vc_model,
             n_steps=vc_steps,
-            device="cuda",
+            device=os.getenv("GPT_LIVE_VC_DEVICE", "cuda").strip() or "cuda",
             output_gain=vc_gain,
             log=engine.log,
         )
@@ -192,6 +205,7 @@ async def health():
         snap["webrtc"] = {
             "connection_state": active.pc.connectionState,
             "ice_connection_state": active.pc.iceConnectionState,
+            "video_encoder": active.video_encoder.backend if active.video_encoder else "default",
             "media": active.media_client.stats(),
         }
         snap["dialog_session"] = active.gpt_live.health_snapshot()
@@ -228,6 +242,8 @@ async def api_offer(payload: OfferPayload):
             loop,
             stride=stride,
             audio_sync_delay_ms=audio_sync_delay_ms,
+            max_slots=_env_int("WEBRTC_AV_MAX_SLOTS", 10),
+            preroll_slots=_env_int("WEBRTC_AV_PREROLL_SLOTS", 0),
             initial_rgb=engine.latest_frame,
         )
         gpt_live = GPTLiveDuplexSession(
@@ -241,7 +257,7 @@ async def api_offer(payload: OfferPayload):
         pc.addTrack(media_client.audio_track)
         video_sender = pc.addTrack(media_client.video_track)
 
-        # Prefer H.264 (libx264 ultrafast) over VP8 for sharp 512x512 low-CPU streaming.
+        # Prefer H.264 over VP8 and bind isolated NVENC / ultrafast libx264 encoder.
         h264_codecs = [
             c for c in codecs.get_capabilities("video").codecs if c.mimeType.lower() == "video/h264"
         ]
@@ -251,6 +267,22 @@ async def api_offer(payload: OfferPayload):
                     tr.setCodecPreferences(h264_codecs)
                     break
 
+        video_encoder = FastH264Encoder(
+            fps=media_client.output_fps,
+            bitrate=_env_int("WEBRTC_VIDEO_BITRATE", 650_000),
+            gop_sec=float(os.getenv("WEBRTC_VIDEO_GOP_SEC", "8.0")),
+            packet_max=_env_int("WEBRTC_VIDEO_PACKET_MAX", 1050),
+            preferred=os.getenv("WEBRTC_H264_ENCODER", "nvenc"),
+        )
+        pace_step_ms = float(os.getenv("WEBRTC_VIDEO_PACE_STEP_MS", "1.8"))
+        pace_max_ms = float(os.getenv("WEBRTC_VIDEO_PACE_MAX_MS", "44.0"))
+        video_executor = bind_dedicated_video_encoder(
+            video_sender,
+            video_encoder,
+            pace_step_sec=pace_step_ms / 1000.0,
+            max_pace_span_sec=pace_max_ms / 1000.0,
+        )
+
         session = ActiveWebRTCSession(
             engine=engine,
             pc=pc,
@@ -259,6 +291,8 @@ async def api_offer(payload: OfferPayload):
             relay_url=relay_url,
             target_ip=target_ip,
             relay_ports=[],
+            video_encoder=video_encoder,
+            video_executor=video_executor,
         )
 
         @pc.on("datachannel")
@@ -331,7 +365,10 @@ async def api_offer(payload: OfferPayload):
             app.state.active_session = session
             engine.log(
                 f"[WEBRTC] offer answered udp_ports={port_map} public_ip={public_ip} "
-                f"fps={media_client.output_fps:g}"
+                f"fps={media_client.output_fps:g} encoder={video_encoder.backend} "
+                f"bitrate={video_encoder.target_bitrate} gop_sec={video_encoder.gop_sec:g} "
+                f"mtu={video_encoder.packet_max} pace_ms={pace_step_ms:g}/{pace_max_ms:g} "
+                f"preroll={media_client.timeline._preroll_slots}/{media_client.timeline._max_slots}"
             )
             return {"sdp": rewritten_sdp, "type": pc.localDescription.type}
         except Exception as exc:

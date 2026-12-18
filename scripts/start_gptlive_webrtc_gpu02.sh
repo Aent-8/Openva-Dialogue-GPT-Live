@@ -22,8 +22,8 @@ export ALLOW_SHARED_DYSTREAM_GPU=1
 export WEBRTC_UDP_RELAY_URL="${WEBRTC_UDP_RELAY_URL:-http://127.0.0.1:18999}"
 export WEBRTC_LOCAL_IP="${WEBRTC_LOCAL_IP:-127.0.0.1}"
 export WEBRTC_PUBLIC_IP="${WEBRTC_PUBLIC_IP:-127.0.0.1}"
-export GPT_LIVE_START_CUSHION_MS="${GPT_LIVE_START_CUSHION_MS:-200}"
-export GPT_LIVE_CONCEAL_WAIT_SEC="${GPT_LIVE_CONCEAL_WAIT_SEC:-0.24}"
+export GPT_LIVE_START_CUSHION_MS="${GPT_LIVE_START_CUSHION_MS:-340}"
+export GPT_LIVE_CONCEAL_WAIT_SEC="${GPT_LIVE_CONCEAL_WAIT_SEC:-0.40}"
 export PATH="$SCRIPT_ROOT/bin:$PATH"
 
 RUNTIME_PATH="${GPT_LIVE_RUNTIME_PYTHONPATH:-$SCRIPT_ROOT/../.runtime_gptlive/site-packages}"
@@ -34,6 +34,8 @@ if [[ -z "${SSL_CERT_FILE:-}" ]]; then
   cert_file="$($PYTHON_BIN -c 'import certifi; print(certifi.where())' 2>/dev/null || true)"
   [[ -n "$cert_file" && -f "$cert_file" ]] && export SSL_CERT_FILE="$cert_file"
 fi
+
+export PYTHONPATH="$SCRIPT_ROOT/research/listener/step1500${PYTHONPATH:+:$PYTHONPATH}"
 
 mkdir -p logs
 if [[ -f "$PID_FILE" ]]; then

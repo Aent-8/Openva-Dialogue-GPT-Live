@@ -52,6 +52,7 @@
       <button id="connectBtn">开始对话</button>
       <button id="interruptBtn" disabled>打断回复</button>
     </div>
+    <p id="micInput" style="font-size:12px;color:#94a3b8;margin:12px 0 0">麦克风：未连接</p>
     <div class="stats">
       <div class="stat"><span class="label">UDP RTT</span><span id="statRtt" class="val">--</span></div>
       <div class="stat"><span class="label">A/V 同步差</span><span id="statJitter" class="val">--</span></div>
@@ -72,9 +73,11 @@
     const statJitter = document.getElementById('statJitter');
     const statFps = document.getElementById('statFps');
     const statLoss = document.getElementById('statLoss');
+    const micInputEl = document.getElementById('micInput');
 
     let pc = null;
     let dc = null;
+    let audioSender = null;
     let localStream = null;
     let remoteStream = null;
     let statsTimer = null;
@@ -94,6 +97,7 @@
     }
 
     function disconnect(msg = '已断开') {
+      audioSender = null;
       if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
       if (dc) { try { dc.close(); } catch (_) {} dc = null; }
       if (pc) { try { pc.close(); } catch (_) {} pc = null; }
@@ -106,6 +110,7 @@
       connectBtn.textContent = '开始对话';
       connectBtn.classList.remove('active');
       interruptBtn.disabled = true;
+      micInputEl.textContent = '麦克风：未连接';
       setStatus(msg);
       addLog(msg);
     }
@@ -120,7 +125,15 @@
         let videoJbMs = null;
         let videoFps = null;
         let totalLost = 0;
+        let micLevel = null;
+        let micPacketsSent = null;
         stats.forEach(report => {
+          if (report.type === 'media-source' && report.kind === 'audio' && typeof report.audioLevel === 'number') {
+            micLevel = report.audioLevel;
+          }
+          if (report.type === 'outbound-rtp' && report.kind === 'audio') {
+            micPacketsSent = report.packetsSent;
+          }
           if (report.type === 'candidate-pair' && report.state === 'succeeded' && report.currentRoundTripTime != null) {
             rttMs = Math.round(report.currentRoundTripTime * 1000);
           }
@@ -158,6 +171,11 @@
         if (avJbSkewMs != null) statJitter.textContent = `${avJbSkewMs >= 0 ? '+' : ''}${avJbSkewMs} ms`;
         if (videoFps != null) statFps.textContent = `${videoFps} fps`;
         statLoss.textContent = String(totalLost);
+        const micTrack = localStream?.getAudioTracks()[0];
+        const micDb = micLevel > 0 ? 20 * Math.log10(micLevel) : null;
+        const micLevelText = micLevel == null ? '音量读数不可用' : (micLevel === 0 ? '输入静音' : `输入 ${micDb.toFixed(1)} dBFS`);
+        const micState = micTrack?.muted ? '音轨静音' : (micTrack?.enabled === false ? '音轨已关闭' : micLevelText);
+        micInputEl.textContent = `${micTrack?.label || '麦克风'} · ${micState} · 已上行 ${micPacketsSent ?? '--'} 包`;
         if (dc && dc.readyState === 'open' && rttMs != null) {
           dc.send(JSON.stringify({
             type: 'client_telemetry',
@@ -169,6 +187,11 @@
             av_jb_skew_ms: avJbSkewMs,
             video_fps: videoFps,
             packets_lost: totalLost,
+            mic_audio_level: micLevel,
+            mic_packets_sent: micPacketsSent,
+            mic_track_label: micTrack?.label ?? '',
+            mic_track_enabled: micTrack?.enabled ?? null,
+            mic_track_muted: micTrack?.muted ?? null,
           }));
         }
       } catch (_) {}
@@ -182,6 +205,9 @@
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
           video: false,
         });
+        const micTrack = localStream.getAudioTracks()[0];
+        addLog(`麦克风设备：${micTrack.label}，采样率：${micTrack.getSettings().sampleRate ?? '未知'}`);
+        micInputEl.textContent = `${micTrack.label || '麦克风'} · 等待输入读数`;
         const connection = new RTCPeerConnection({ iceServers: [] });
         pc = connection;
 
@@ -195,17 +221,46 @@
           } catch (_) {}
         };
 
-        remoteStream = new MediaStream();
-        videoEl.srcObject = remoteStream;
+        remoteStream = null;
         videoEl.muted = false;
         videoEl.addEventListener('playing', () => avatarEl.classList.add('showLive'), { once: true });
 
+        const JITTER_TARGET_MS = 60;
         connection.ontrack = event => {
-          if (!remoteStream.getTracks().includes(event.track)) {
-            remoteStream.addTrack(event.track);
+          // Bind browser-native unified msid MediaStream so WebRTC lip-sync stays active.
+          const inboundStream = (event.streams && event.streams[0]) || null;
+          if (inboundStream) {
+            if (videoEl.srcObject !== inboundStream) {
+              remoteStream = inboundStream;
+              videoEl.srcObject = inboundStream;
+            }
+          } else {
+            if (!remoteStream) {
+              remoteStream = new MediaStream();
+              videoEl.srcObject = remoteStream;
+            }
+            if (!remoteStream.getTracks().includes(event.track)) {
+              remoteStream.addTrack(event.track);
+            }
+          }
+          // Cap receiver jitter buffer target so post-spike audio/video buffers recover promptly.
+          const receiver = event.receiver;
+          let jbInfo = 'unsupported';
+          if (receiver) {
+            if ('jitterBufferTarget' in receiver) {
+              try {
+                receiver.jitterBufferTarget = JITTER_TARGET_MS;
+                jbInfo = `jitterBufferTarget=${JITTER_TARGET_MS}ms`;
+              } catch (_) {}
+            } else if ('playoutDelayHint' in receiver) {
+              try {
+                receiver.playoutDelayHint = JITTER_TARGET_MS / 1000;
+                jbInfo = `playoutDelayHint=${JITTER_TARGET_MS}ms`;
+              } catch (_) {}
+            }
           }
           videoEl.play().catch(e => addLog('media play: ' + e));
-          addLog(`${event.track.kind} track attached to unified MediaStream`);
+          addLog(`${event.track.kind} track attached (${inboundStream ? 'native msid stream' : 'fallback stream'}, ${jbInfo})`);
         };
 
         connection.onconnectionstatechange = () => {
@@ -221,7 +276,8 @@
           }
         };
 
-        connection.addTransceiver(localStream.getAudioTracks()[0], { direction: 'sendrecv' });
+        const audioTransceiver = connection.addTransceiver(localStream.getAudioTracks()[0], { direction: 'sendrecv' });
+        audioSender = audioTransceiver.sender;
         connection.addTransceiver('video', { direction: 'recvonly' });
 
         const offer = await connection.createOffer();
